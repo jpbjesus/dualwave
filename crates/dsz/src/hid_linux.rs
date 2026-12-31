@@ -512,16 +512,63 @@ impl<'a> Reader<'a> {
 pub struct Writer<'a> { dev: &'a HidDevice }
 
 fn output_valid(dev: &HidDevice, report: &[u8]) -> bool {
-    let Some(&id) = report.first() else { return false; };
-    let Some(kind) = ds_proto::ds4::identify(dev.info.vid, dev.info.pid) else { return false; };
-    if !kind.has_output { return false; }
+    let Some(&id) = report.first() else {
+        eprintln!("DualWave HID reject: empty report");
+        return false;
+    };
+
+    let kind = ds_proto::ds4::identify(dev.info.vid, dev.info.pid);
+
+    let Some(kind) = kind else {
+        eprintln!(
+            "DualWave HID reject: unknown device VID={:04x} PID={:04x} bus={} ID={:#04x} len={}",
+            dev.info.vid, dev.info.pid, dev.bus, id, report.len()
+        );
+        return false;
+    };
+
+    if !kind.has_output {
+        eprintln!("DualWave HID reject: device has no output capability");
+        return false;
+    }
+
     let expected = if kind.model.is_dualshock4() {
-        if dev.bus == BUS_BLUETOOTH { (id == 0x11).then_some(78) } else { (id == 0x05).then_some(32) }
+        if dev.bus == BUS_BLUETOOTH {
+            match id {
+                0x11 => Some(78),
+                0x17 => Some(ds_proto::ds4::AUDIO_REPORT_LEN),
+                _ => None,
+            }
+        } else {
+            (id == 0x05).then_some(32)
+        }
     } else if dev.bus == BUS_BLUETOOTH {
-        match id { 0x31 => Some(78), 0x32 => Some(ds_proto::stream::REPORT_LEN),
-            0x39 => Some(ds_proto::stream::AUDIO_REPORT_LEN), _ => None }
-    } else { (id == 0x02).then_some(ds_proto::USB_OUTPUT_LEN) };
-    expected == Some(report.len()) && report.len() <= MAX_REPORT
+        match id {
+            0x31 => Some(78),
+            0x32 => Some(ds_proto::stream::REPORT_LEN),
+            0x39 => Some(ds_proto::stream::AUDIO_REPORT_LEN),
+            _ => None,
+        }
+    } else {
+        (id == 0x02).then_some(ds_proto::USB_OUTPUT_LEN)
+    };
+
+    let valid = expected == Some(report.len()) && report.len() <= MAX_REPORT;
+
+    if !valid {
+        eprintln!(
+            "DualWave HID reject: VID={:04x} PID={:04x} bus={} ID={:#04x} len={} expected={:?} max={}",
+            dev.info.vid,
+            dev.info.pid,
+            dev.bus,
+            id,
+            report.len(),
+                  expected,
+                  MAX_REPORT
+        );
+    }
+
+    valid
 }
 
 impl Writer<'_> {
@@ -873,6 +920,19 @@ mod tests {
         assert!(output_valid(&dev, &[0x05; 32]));
         dev.bus = BUS_BLUETOOTH;
         assert!(output_valid(&dev, &[0x11; 78]));
+        assert!(output_valid(
+            &dev,
+            &[0x17; ds_proto::ds4::AUDIO_REPORT_LEN]
+        ));
+        assert!(!output_valid(
+            &dev,
+            &[0x17; ds_proto::ds4::AUDIO_REPORT_LEN - 1]
+        ));
+        assert!(!output_valid(
+            &dev,
+            &[0x17; ds_proto::ds4::AUDIO_REPORT_LEN + 1]
+        ));
+        assert!(!output_valid(&dev, &[0x18; 526]));
         assert!(!output_valid(&dev, &[0x05; 32]));
         dev.info.vid = 0x0f0d;
         dev.info.pid = 0x00ee;
